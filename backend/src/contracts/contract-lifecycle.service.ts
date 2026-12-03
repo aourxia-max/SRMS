@@ -36,7 +36,7 @@ export class ContractLifecycleService implements OnApplicationBootstrap {
       if (await this.activate(contract, now)) activated += 1;
     }
     for (const contract of active) {
-      if (await this.beginCheckout(contract, now)) pendingCheckout += 1;
+      if (await this.beginCheckout(contract, now, day)) pendingCheckout += 1;
     }
     return { activated, pendingCheckout };
   }
@@ -78,12 +78,17 @@ export class ContractLifecycleService implements OnApplicationBootstrap {
   private async beginCheckout(
     contract: { id: number; contractNo: string; roomId: number },
     now: Date,
+    day: Date,
   ) {
     return this.prisma.db.$transaction(
       async (tx) => {
         const locked = await lockRoomAndTargetContract(tx, contract.id);
         const changed = await tx.contract.updateMany({
-          where: { id: contract.id, status: 'ACTIVE' },
+          where: {
+            id: contract.id,
+            status: 'ACTIVE',
+            endDate: { lte: day },
+          },
           data: { status: 'PENDING_CHECKOUT' },
         });
         if (changed.count !== 1) return false;

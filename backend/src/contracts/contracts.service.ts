@@ -38,6 +38,7 @@ import {
 import { contractBusinessDay } from './contract-business-day';
 import { ContractDepositService } from './contract-deposit.service';
 import { assertContractNotVoided } from './contract-operability';
+import { lockRoomAndTargetContract } from './contract-room-locks';
 
 type FixedContractInput = {
   externalContractNo?: string;
@@ -284,162 +285,274 @@ export class ContractsService {
   }
 
   async approveChange(changeId: number, user: AuthUser) {
-    return this.prisma.db.$transaction(async (tx) => {
-      await tx.$queryRaw(
-        Prisma.sql`SELECT id FROM contracts WHERE id = (SELECT contract_id FROM contract_changes WHERE id = ${changeId}) FOR UPDATE`,
-      );
-      await tx.$queryRaw(
-        Prisma.sql`SELECT id FROM contract_changes WHERE id = ${changeId} FOR UPDATE`,
-      );
-      const change = await tx.contractChange.findUniqueOrThrow({
-        where: { id: changeId },
-        include: {
-          contract: {
-            include: {
-              members: { where: { isCurrent: true } },
-              concessions: { where: { status: 'ACTIVE' } },
-              pricingTiers: true,
-              bills: { orderBy: { periodSeq: 'asc' } },
+    return this.prisma.db.$transaction(
+      async (tx) => {
+        const changeIdentity = await tx.contractChange.findUniqueOrThrow({
+          where: { id: changeId },
+          select: { contractId: true },
+        });
+        await lockRoomAndTargetContract(tx, changeIdentity.contractId);
+        await tx.$queryRaw(
+          Prisma.sql`SELECT id FROM contract_changes WHERE id = ${changeId} FOR UPDATE`,
+        );
+        const change = await tx.contractChange.findUniqueOrThrow({
+          where: { id: changeId },
+          include: {
+            contract: {
+              include: {
+                members: { where: { isCurrent: true } },
+                concessions: { where: { status: 'ACTIVE' } },
+                pricingTiers: true,
+                bills: { orderBy: { periodSeq: 'asc' } },
+                room: {
+                  select: { id: true, roomStatus: true, deletedAt: true },
+                },
+                checkoutSettlements: {
+                  where: { status: { not: 'CANCELLED' } },
+                  select: { id: true, status: true },
+                },
+              },
             },
           },
-        },
-      });
-      if (change.approvalStatus !== 'PENDING')
-        throw new BadRequestException('只有待审批变更可以确认');
-      assertContractNotVoided(change.contract.status, '确认合同变更');
-      const dto: SubmitContractChangeDto = {
-        changeType: change.changeType as SubmitContractChangeDto['changeType'],
-        effectiveDate: change.effectiveDate.toISOString().slice(0, 10),
-        afterSnapshot: change.afterSnapshot as Record<string, unknown>,
-        reason: change.reason,
-      };
-      this.validateChange(change.contract, dto);
-      const effectiveDate = new Date(dto.effectiveDate);
-      const periods = buildBillingPeriods(
-        change.contract.startDate,
-        dto.changeType === 'TERM'
-          ? new Date(String(dto.afterSnapshot.endDate))
-          : change.contract.endDate,
-      );
-      if (
-        !periods.some(
-          (period) => period.start.getTime() === effectiveDate.getTime(),
+        });
+        if (change.approvalStatus !== 'PENDING')
+          throw new BadRequestException('只有待审批变更可以确认');
+        assertContractNotVoided(change.contract.status, '确认合同变更');
+        const dto: SubmitContractChangeDto = {
+          changeType:
+            change.changeType as SubmitContractChangeDto['changeType'],
+          effectiveDate: change.effectiveDate.toISOString().slice(0, 10),
+          afterSnapshot: change.afterSnapshot as Record<string, unknown>,
+          reason: change.reason,
+        };
+        this.validateChange(change.contract, dto);
+        const effectiveDate = new Date(dto.effectiveDate);
+        const periods = buildBillingPeriods(
+          change.contract.startDate,
+          dto.changeType === 'TERM'
+            ? new Date(String(dto.afterSnapshot.endDate))
+            : change.contract.endDate,
+        );
+        if (
+          !periods.some(
+            (period) => period.start.getTime() === effectiveDate.getTime(),
+          )
         )
-      )
-        throw new BadRequestException('变更生效日期必须为一个账期开始日');
-      const lockedBills = change.contract.bills.filter(
-        (bill) =>
-          bill.periodStart >= effectiveDate &&
-          new Prisma.Decimal(bill.receivedAmount).gt(0),
-      );
-      if (lockedBills.length)
-        throw new ConflictException(
-          '生效日后的账单已有收款，金额已锁定，不能确认变更',
+          throw new BadRequestException('变更生效日期必须为一个账期开始日');
+        const lockedBills = change.contract.bills.filter(
+          (bill) =>
+            bill.periodStart >= effectiveDate &&
+            new Prisma.Decimal(bill.receivedAmount).gt(0),
         );
+        if (lockedBills.length)
+          throw new ConflictException(
+            '生效日后的账单已有收款，金额已锁定，不能确认变更',
+          );
 
-      const after = dto.afterSnapshot;
-      let monthlyRent: Prisma.Decimal.Value = change.contract.monthlyRent;
-      let endDate = change.contract.endDate;
-      let concessions: Array<{
-        concessionType: string;
-        applyMode: string;
-        startDate: Date | null;
-        endDate: Date | null;
-        fixedAmount?: Prisma.Decimal.Value | null;
-        discountRate?: Prisma.Decimal.Value | null;
-        billingPeriodCount?: number | null;
-      }> = change.contract.concessions;
-      if (dto.changeType === 'RENT') {
-        monthlyRent = new Prisma.Decimal(String(after.monthlyRent));
-        await tx.contract.update({
-          where: { id: change.contractId },
-          data: { monthlyRent },
-        });
-      }
-      if (dto.changeType === 'TERM') {
-        endDate = new Date(String(after.endDate));
-        await tx.contract.update({
-          where: { id: change.contractId },
-          data: { endDate },
-        });
-      }
-      if (dto.changeType === 'PRIMARY_TENANT') {
-        const tenantId = Number(after.primaryTenantId);
-        await tx.tenant.findUniqueOrThrow({ where: { id: tenantId } });
-        await tx.contractMember.updateMany({
-          where: {
-            contractId: change.contractId,
-            isCurrent: true,
-            memberRole: 'PRIMARY',
-          },
-          data: { memberRole: 'SECONDARY' },
-        });
-        const member = change.contract.members.find(
-          (item) => item.tenantId === tenantId,
-        );
-        if (member)
-          await tx.contractMember.update({
-            where: { id: member.id },
-            data: { memberRole: 'PRIMARY' },
+        const after = dto.afterSnapshot;
+        const approvedAt = new Date();
+        let monthlyRent: Prisma.Decimal.Value = change.contract.monthlyRent;
+        let endDate = change.contract.endDate;
+        let concessions: Array<{
+          concessionType: string;
+          applyMode: string;
+          startDate: Date | null;
+          endDate: Date | null;
+          fixedAmount?: Prisma.Decimal.Value | null;
+          discountRate?: Prisma.Decimal.Value | null;
+          billingPeriodCount?: number | null;
+        }> = change.contract.concessions;
+        if (dto.changeType === 'RENT') {
+          monthlyRent = new Prisma.Decimal(String(after.monthlyRent));
+          await tx.contract.update({
+            where: { id: change.contractId },
+            data: { monthlyRent },
           });
-        else
-          await tx.contractMember.create({
+        }
+        if (dto.changeType === 'TERM') {
+          endDate = new Date(String(after.endDate));
+          const shouldRestoreContract =
+            change.contract.status === 'PENDING_CHECKOUT' &&
+            endDate > change.contract.endDate &&
+            endDate > contractBusinessDay(approvedAt);
+          if (shouldRestoreContract) {
+            if (change.contract.room.deletedAt) {
+              throw new ConflictException('房源已删除，不能确认延期');
+            }
+            if (change.contract.checkoutSettlements.length > 0) {
+              throw new ConflictException('该合同已有退租结算，不能确认延期');
+            }
+            if (
+              change.contract.room.roomStatus !== 'PENDING_CHECKOUT' &&
+              change.contract.room.roomStatus !== 'RENTED'
+            ) {
+              throw new ConflictException(
+                '房源状态与待退租合同不一致，请先核对房源状态',
+              );
+            }
+            const overlappingContract = await tx.contract.findFirst({
+              where: {
+                id: { not: change.contractId },
+                roomId: change.contract.roomId,
+                status: {
+                  in: ['PENDING_START', 'ACTIVE', 'PENDING_CHECKOUT'],
+                },
+                startDate: { lte: endDate },
+                endDate: { gte: change.contract.startDate },
+              },
+              select: { id: true },
+            });
+            if (overlappingContract) {
+              throw new ConflictException(
+                '该房源存在其他有效合同，不能恢复延期合同',
+              );
+            }
+          }
+          await tx.contract.update({
+            where: { id: change.contractId },
             data: {
+              endDate,
+              ...(shouldRestoreContract ? { status: 'ACTIVE' as const } : {}),
+            },
+          });
+          if (shouldRestoreContract) {
+            const roomWasPendingCheckout =
+              change.contract.room.roomStatus === 'PENDING_CHECKOUT';
+            if (roomWasPendingCheckout) {
+              const restoredRoom = await tx.room.updateMany({
+                where: {
+                  id: change.contract.roomId,
+                  roomStatus: 'PENDING_CHECKOUT',
+                  deletedAt: null,
+                },
+                data: {
+                  roomStatus: 'RENTED',
+                  statusChangedAt: approvedAt,
+                },
+              });
+              if (restoredRoom.count !== 1) {
+                throw new ConflictException('房源状态已变化，请刷新后重试');
+              }
+              await tx.roomStatusHistory.create({
+                data: {
+                  roomId: change.contract.roomId,
+                  fromStatus: 'PENDING_CHECKOUT',
+                  toStatus: 'RENTED',
+                  changeReason: `合同延期恢复履行：${change.contract.contractNo}`,
+                  businessType: 'CONTRACT',
+                  businessId: change.contractId,
+                  changedAt: approvedAt,
+                  changedBy: user.id,
+                },
+              });
+            }
+            await tx.operationLog.create({
+              data: {
+                module: 'CONTRACT',
+                action: 'RESTORE_CONTRACT_AFTER_TERM_EXTENSION',
+                entityType: 'CONTRACT',
+                entityId: change.contractId,
+                entityNo: change.contract.contractNo,
+                summary: `合同延期审批后恢复履行：${change.contract.contractNo}`,
+                beforeData: {
+                  contractStatus: change.contract.status,
+                  endDate: change.contract.endDate.toISOString().slice(0, 10),
+                  roomStatus: change.contract.room.roomStatus,
+                },
+                afterData: {
+                  contractStatus: 'ACTIVE',
+                  endDate: endDate.toISOString().slice(0, 10),
+                  roomStatus: 'RENTED',
+                },
+                reason: change.reason,
+                operatorId: user.id,
+                operatorRole: user.role,
+                occurredAt: approvedAt,
+              },
+            });
+          }
+        }
+        if (dto.changeType === 'PRIMARY_TENANT') {
+          const tenantId = Number(after.primaryTenantId);
+          await tx.tenant.findUniqueOrThrow({ where: { id: tenantId } });
+          await tx.contractMember.updateMany({
+            where: {
               contractId: change.contractId,
-              tenantId,
+              isCurrent: true,
               memberRole: 'PRIMARY',
             },
+            data: { memberRole: 'SECONDARY' },
           });
-      }
-      if (dto.changeType === 'CONCESSION') {
-        const next = after.concessions as ConcessionDto[];
-        assertConcessions(next);
-        await tx.contractConcession.updateMany({
-          where: { contractId: change.contractId, status: 'ACTIVE' },
-          data: { status: 'CANCELLED' },
-        });
-        if (next.length) {
-          await tx.contractConcession.createMany({
-            data: next.map((item) => ({
-              contractId: change.contractId,
-              concessionType: item.concessionType,
-              applyMode: item.applyMode,
+          const member = change.contract.members.find(
+            (item) => item.tenantId === tenantId,
+          );
+          if (member)
+            await tx.contractMember.update({
+              where: { id: member.id },
+              data: { memberRole: 'PRIMARY' },
+            });
+          else
+            await tx.contractMember.create({
+              data: {
+                contractId: change.contractId,
+                tenantId,
+                memberRole: 'PRIMARY',
+              },
+            });
+        }
+        if (dto.changeType === 'CONCESSION') {
+          const next = after.concessions as ConcessionDto[];
+          assertConcessions(next);
+          await tx.contractConcession.updateMany({
+            where: { contractId: change.contractId, status: 'ACTIVE' },
+            data: { status: 'CANCELLED' },
+          });
+          if (next.length) {
+            await tx.contractConcession.createMany({
+              data: next.map((item) => ({
+                contractId: change.contractId,
+                concessionType: item.concessionType,
+                applyMode: item.applyMode,
+                startDate: item.startDate ? new Date(item.startDate) : null,
+                endDate: item.endDate ? new Date(item.endDate) : null,
+                fixedAmount: item.fixedAmount ?? null,
+                discountRate: item.discountRate ?? null,
+                billingPeriodCount: item.billingPeriodCount ?? null,
+                reason: item.reason,
+              })),
+            });
+            concessions = next.map((item) => ({
+              ...item,
               startDate: item.startDate ? new Date(item.startDate) : null,
               endDate: item.endDate ? new Date(item.endDate) : null,
-              fixedAmount: item.fixedAmount ?? null,
-              discountRate: item.discountRate ?? null,
-              billingPeriodCount: item.billingPeriodCount ?? null,
-              reason: item.reason,
-            })),
-          });
-          concessions = next.map((item) => ({
-            ...item,
-            startDate: item.startDate ? new Date(item.startDate) : null,
-            endDate: item.endDate ? new Date(item.endDate) : null,
-            status: 'ACTIVE' as const,
-          }));
-        } else concessions = [];
-      }
-      if (dto.changeType !== 'PRIMARY_TENANT') {
-        await this.rebuildOpenBills(
-          tx,
-          change.contract,
-          periods,
-          effectiveDate,
-          monthlyRent,
-          endDate,
-          concessions,
-        );
-      }
-      return tx.contractChange.update({
-        where: { id: changeId },
-        data: {
-          approvalStatus: 'APPROVED',
-          approvedBy: user.id,
-          approvedAt: new Date(),
-        },
-      });
-    });
+              status: 'ACTIVE' as const,
+            }));
+          } else concessions = [];
+        }
+        if (dto.changeType !== 'PRIMARY_TENANT') {
+          await this.rebuildOpenBills(
+            tx,
+            change.contract,
+            periods,
+            effectiveDate,
+            monthlyRent,
+            endDate,
+            concessions,
+          );
+        }
+        return tx.contractChange.update({
+          where: { id: changeId },
+          data: {
+            approvalStatus: 'APPROVED',
+            approvedBy: user.id,
+            approvedAt,
+          },
+        });
+      },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+      },
+    );
   }
 
   private validateChange(

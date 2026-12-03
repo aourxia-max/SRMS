@@ -490,7 +490,7 @@ describe('ContractsService', () => {
     );
   });
 
-  it('orders contract change approve as contract lock, reload, then contract write', async () => {
+  it('orders contract change approve as room, contract and change locks before reload and write', async () => {
     const firstWriteError = new Error('contract change approve write reached');
     const firstWrite = jest.fn().mockRejectedValue(firstWriteError);
     const reload = jest.fn().mockResolvedValue({
@@ -515,13 +515,21 @@ describe('ContractsService', () => {
         bills: [],
       },
     });
+    const queryRaw = jest.fn((query: { strings?: readonly string[] }) => {
+      const statement = query.strings?.join('?') ?? '';
+      if (statement.includes('FROM contracts')) return [{ id: 1, roomId: 1 }];
+      return [{ id: 1 }];
+    });
     const tx = {
-      $queryRaw: jest.fn().mockResolvedValue([{ id: 1 }]),
+      $queryRaw: queryRaw,
       contractChange: {
         findUniqueOrThrow: reload,
         update: jest.fn(),
       },
-      contract: { update: firstWrite },
+      contract: {
+        findUnique: jest.fn().mockResolvedValue({ id: 1, roomId: 1 }),
+        update: firstWrite,
+      },
     };
     const service = new ContractsService({
       db: {
@@ -535,12 +543,283 @@ describe('ContractsService', () => {
       firstWriteError,
     );
 
-    expectContractMutationOrder(
-      'contractChange.approve',
-      tx.$queryRaw,
-      reload,
-      firstWrite,
+    const lockStatements = queryRaw.mock.calls.map(
+      ([query]) => query.strings?.join('?') ?? '',
     );
+    expect(lockStatements).toEqual([
+      expect.stringContaining('FROM rooms'),
+      expect.stringContaining('FROM contracts'),
+      expect.stringContaining('FROM contract_changes'),
+    ]);
+    expect(
+      lockStatements.every((statement) => statement.includes('FOR UPDATE')),
+    ).toBe(true);
+    expect(queryRaw.mock.invocationCallOrder.at(-1)).toBeLessThan(
+      reload.mock.invocationCallOrder.at(-1)!,
+    );
+    expect(reload.mock.invocationCallOrder.at(-1)).toBeLessThan(
+      firstWrite.mock.invocationCallOrder[0],
+    );
+  });
+
+  function termExtensionApprovalFixture(input?: {
+    roomStatus?: 'PENDING_CHECKOUT' | 'RENTED' | 'EMPTY';
+    roomDeletedAt?: Date | null;
+    contractStatus?: 'PENDING_CHECKOUT' | 'ACTIVE';
+    newEndDate?: string;
+    roomUpdateCount?: number;
+    checkoutSettlements?: Array<{ id: number; status: string }>;
+    overlappingContract?: { id: number } | null;
+  }) {
+    const contractUpdate = jest.fn().mockResolvedValue({ id: 65 });
+    const roomUpdateMany = jest
+      .fn()
+      .mockResolvedValue({ count: input?.roomUpdateCount ?? 1 });
+    const historyCreate = jest.fn().mockResolvedValue({ id: 468 });
+    const operationLogCreate = jest.fn().mockResolvedValue({ id: 900 });
+    const approvedChange = {
+      id: 16,
+      contractId: 65,
+      changeType: 'TERM',
+      effectiveDate: new Date('2025-11-01'),
+      afterSnapshot: { endDate: input?.newEndDate ?? '2026-11-30' },
+      reason: '续签一年',
+      approvalStatus: 'PENDING',
+      contract: {
+        id: 65,
+        roomId: 85,
+        status: input?.contractStatus ?? 'PENDING_CHECKOUT',
+        contractNo: 'HT20250065 | 1栋504 | 测试承租人',
+        startDate: new Date('2025-11-01'),
+        endDate: new Date('2025-11-30'),
+        pricingMode: 'FIXED',
+        monthlyRent: '1100',
+        members: [],
+        concessions: [],
+        pricingTiers: [],
+        bills: [],
+        room: {
+          id: 85,
+          roomStatus: input?.roomStatus ?? 'PENDING_CHECKOUT',
+          deletedAt: input?.roomDeletedAt ?? null,
+        },
+        checkoutSettlements: input?.checkoutSettlements ?? [],
+      },
+    };
+    const queryRaw = jest.fn(
+      (query: { strings?: readonly string[]; values?: unknown[] }) => {
+        const statement = query.strings?.join('?') ?? '';
+        if (statement.includes('FROM rooms')) return [{ id: 85 }];
+        if (statement.includes('FROM contracts'))
+          return [{ id: 65, roomId: 85 }];
+        return [{ id: 16 }];
+      },
+    );
+    const tx = {
+      $queryRaw: queryRaw,
+      contractChange: {
+        findUniqueOrThrow: jest.fn().mockResolvedValue(approvedChange),
+        update: jest.fn().mockResolvedValue({ id: 16 }),
+      },
+      contract: {
+        findUnique: jest.fn().mockResolvedValue({ id: 65, roomId: 85 }),
+        findFirst: jest
+          .fn()
+          .mockResolvedValue(input?.overlappingContract ?? null),
+        update: contractUpdate,
+      },
+      room: { updateMany: roomUpdateMany },
+      rentBill: {
+        update: jest.fn().mockResolvedValue({}),
+        create: jest.fn().mockResolvedValue({}),
+      },
+      roomStatusHistory: { create: historyCreate },
+      operationLog: { create: operationLogCreate },
+    };
+    const transaction = jest.fn(
+      (callback: (value: typeof tx) => Promise<unknown>) => callback(tx),
+    );
+    const service = new ContractsService({
+      db: {
+        $transaction: transaction,
+      },
+    } as never);
+    return {
+      service,
+      tx,
+      contractUpdate,
+      roomUpdateMany,
+      historyCreate,
+      operationLogCreate,
+      transaction,
+    };
+  }
+
+  it('restores an automatically expired contract and room when a future term extension is approved', async () => {
+    const test = termExtensionApprovalFixture();
+
+    await expect(test.service.approveChange(16, superAdmin)).resolves.toEqual({
+      id: 16,
+    });
+
+    expect(test.contractUpdate).toHaveBeenCalledWith({
+      where: { id: 65 },
+      data: {
+        endDate: new Date('2026-11-30'),
+        status: 'ACTIVE',
+      },
+    });
+    expect(test.roomUpdateMany).toHaveBeenCalledWith({
+      where: {
+        id: 85,
+        roomStatus: 'PENDING_CHECKOUT',
+        deletedAt: null,
+      },
+      data: {
+        roomStatus: 'RENTED',
+        statusChangedAt: new Date('2025-12-01T00:00:00.000Z'),
+      },
+    });
+    expect(test.historyCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        roomId: 85,
+        fromStatus: 'PENDING_CHECKOUT',
+        toStatus: 'RENTED',
+        businessType: 'CONTRACT',
+        businessId: 65,
+      }),
+    });
+    expect(test.operationLogCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        action: 'RESTORE_CONTRACT_AFTER_TERM_EXTENSION',
+        entityId: 65,
+        operatorId: superAdmin.id,
+        operatorRole: superAdmin.role,
+      }),
+    });
+    expect(test.transaction).toHaveBeenCalledWith(expect.any(Function), {
+      isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+    });
+  });
+
+  it('rejects a term extension status restore when a non-cancelled checkout settlement exists', async () => {
+    const test = termExtensionApprovalFixture({
+      checkoutSettlements: [{ id: 7, status: 'DRAFT' }],
+    });
+
+    await expect(test.service.approveChange(16, superAdmin)).rejects.toThrow(
+      '该合同已有退租结算，不能确认延期',
+    );
+
+    expect(test.contractUpdate).not.toHaveBeenCalled();
+    expect(test.roomUpdateMany).not.toHaveBeenCalled();
+    expect(test.historyCreate).not.toHaveBeenCalled();
+    expect(test.operationLogCreate).not.toHaveBeenCalled();
+  });
+
+  it('restores the contract without duplicating room history when the room is already rented', async () => {
+    const test = termExtensionApprovalFixture({ roomStatus: 'RENTED' });
+
+    await expect(test.service.approveChange(16, superAdmin)).resolves.toEqual({
+      id: 16,
+    });
+
+    expect(test.contractUpdate).toHaveBeenCalledWith({
+      where: { id: 65 },
+      data: {
+        endDate: new Date('2026-11-30'),
+        status: 'ACTIVE',
+      },
+    });
+    expect(test.roomUpdateMany).not.toHaveBeenCalled();
+    expect(test.historyCreate).not.toHaveBeenCalled();
+    expect(test.operationLogCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('approves a normal active-contract extension without running status recovery', async () => {
+    const test = termExtensionApprovalFixture({
+      contractStatus: 'ACTIVE',
+      roomStatus: 'RENTED',
+    });
+
+    await expect(test.service.approveChange(16, superAdmin)).resolves.toEqual({
+      id: 16,
+    });
+
+    expect(test.contractUpdate).toHaveBeenCalledWith({
+      where: { id: 65 },
+      data: { endDate: new Date('2026-11-30') },
+    });
+    expect(test.roomUpdateMany).not.toHaveBeenCalled();
+    expect(test.historyCreate).not.toHaveBeenCalled();
+    expect(test.operationLogCreate).not.toHaveBeenCalled();
+  });
+
+  it('does not restore a pending-checkout contract when the new end date is the current business day', async () => {
+    const test = termExtensionApprovalFixture({ newEndDate: '2025-12-01' });
+
+    await expect(test.service.approveChange(16, superAdmin)).resolves.toEqual({
+      id: 16,
+    });
+
+    expect(test.contractUpdate).toHaveBeenCalledWith({
+      where: { id: 65 },
+      data: { endDate: new Date('2025-12-01') },
+    });
+    expect(test.roomUpdateMany).not.toHaveBeenCalled();
+    expect(test.historyCreate).not.toHaveBeenCalled();
+    expect(test.operationLogCreate).not.toHaveBeenCalled();
+  });
+
+  it('rejects a term extension status restore when the room has an unsafe status', async () => {
+    const test = termExtensionApprovalFixture({ roomStatus: 'EMPTY' });
+
+    await expect(test.service.approveChange(16, superAdmin)).rejects.toThrow(
+      '房源状态与待退租合同不一致，请先核对房源状态',
+    );
+
+    expect(test.contractUpdate).not.toHaveBeenCalled();
+    expect(test.roomUpdateMany).not.toHaveBeenCalled();
+    expect(test.operationLogCreate).not.toHaveBeenCalled();
+  });
+
+  it('rejects a term extension status restore when the room was deleted', async () => {
+    const test = termExtensionApprovalFixture({
+      roomDeletedAt: new Date('2025-11-30T08:00:00.000Z'),
+    });
+
+    await expect(test.service.approveChange(16, superAdmin)).rejects.toThrow(
+      '房源已删除，不能确认延期',
+    );
+
+    expect(test.contractUpdate).not.toHaveBeenCalled();
+    expect(test.roomUpdateMany).not.toHaveBeenCalled();
+    expect(test.operationLogCreate).not.toHaveBeenCalled();
+  });
+
+  it('rolls back status recovery when the room changed after the locked reload', async () => {
+    const test = termExtensionApprovalFixture({ roomUpdateCount: 0 });
+
+    await expect(test.service.approveChange(16, superAdmin)).rejects.toThrow(
+      '房源状态已变化，请刷新后重试',
+    );
+
+    expect(test.historyCreate).not.toHaveBeenCalled();
+    expect(test.operationLogCreate).not.toHaveBeenCalled();
+  });
+
+  it('rejects a term extension status restore when another active contract overlaps the room', async () => {
+    const test = termExtensionApprovalFixture({
+      overlappingContract: { id: 99 },
+    });
+
+    await expect(test.service.approveChange(16, superAdmin)).rejects.toThrow(
+      '该房源存在其他有效合同，不能恢复延期合同',
+    );
+
+    expect(test.contractUpdate).not.toHaveBeenCalled();
+    expect(test.roomUpdateMany).not.toHaveBeenCalled();
+    expect(test.operationLogCreate).not.toHaveBeenCalled();
   });
 
   it('orders contract change reject as contract lock, reload, then rejection write', async () => {
@@ -682,7 +961,14 @@ describe('ContractsService', () => {
 
     const approveUpdate = jest.fn();
     const approveTx = {
-      $queryRaw: jest.fn().mockResolvedValue([{ id: 1 }]),
+      $queryRaw: jest.fn((query: { strings?: readonly string[] }) => {
+        const statement = query.strings?.join('?') ?? '';
+        if (statement.includes('FROM contracts')) return [{ id: 1, roomId: 1 }];
+        return [{ id: 1 }];
+      }),
+      contract: {
+        findUnique: jest.fn().mockResolvedValue({ id: 1, roomId: 1 }),
+      },
       contractChange: {
         findUniqueOrThrow: jest.fn().mockResolvedValue({
           id: 9,

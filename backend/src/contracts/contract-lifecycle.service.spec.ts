@@ -143,7 +143,11 @@ describe('ContractLifecycleService', () => {
       pendingCheckout: 1,
     });
     expect(test.contractUpdateMany).toHaveBeenLastCalledWith({
-      where: { id: 2, status: 'ACTIVE' },
+      where: {
+        id: 2,
+        status: 'ACTIVE',
+        endDate: { lte: new Date('2026-07-27T00:00:00.000Z') },
+      },
       data: { status: 'PENDING_CHECKOUT' },
     });
     expect(test.roomUpdateMany).toHaveBeenCalledWith(
@@ -167,6 +171,28 @@ describe('ContractLifecycleService', () => {
     await expect(test.service.run(now)).resolves.toEqual({
       activated: 0,
       pendingCheckout: 0,
+    });
+    expect(test.roomUpdateMany).not.toHaveBeenCalled();
+    expect(test.roomStatusHistoryCreate).not.toHaveBeenCalled();
+  });
+
+  it('does not touch the room when a scanned contract was extended before the locked update', async () => {
+    const test = createService({
+      active: [{ id: 4, contractNo: 'TEST-EXTENDED', roomId: 40 }],
+      checkoutChanged: 0,
+    });
+
+    await expect(test.service.run(now)).resolves.toEqual({
+      activated: 0,
+      pendingCheckout: 0,
+    });
+    expect(test.contractUpdateMany).toHaveBeenCalledWith({
+      where: {
+        id: 4,
+        status: 'ACTIVE',
+        endDate: { lte: new Date('2026-07-27T00:00:00.000Z') },
+      },
+      data: { status: 'PENDING_CHECKOUT' },
     });
     expect(test.roomUpdateMany).not.toHaveBeenCalled();
     expect(test.roomStatusHistoryCreate).not.toHaveBeenCalled();
